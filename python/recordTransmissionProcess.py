@@ -2,6 +2,7 @@
 
 import localRecordQueue
 import pixDeliveryConfirmation
+import recordUploadDiagnostics
 import rwServerPairingSettings
 import rwSystemId
 import shared_resource
@@ -26,12 +27,19 @@ def _send_batch(
     file_path,
     fieldnames,
     allow_during_customer_interaction=False,
+    progress=None,
+    label="transactions",
 ):
     if not records or _customer_interaction_blocks(
         allow_during_customer_interaction
     ):
         return 0
 
+    if progress is not None:
+        progress["stage"] = label + ".upload"
+        progress[label + "_submitted"] = len(records)
+        if label == "transactions":
+            progress["transactions_first"] = records[0].get("datetime")
     response = post_json(
         endpoint,
         {
@@ -41,12 +49,27 @@ def _send_batch(
         rwServerPairingSettings.read_pairing_token(),
         timeout=15,
     )
-    return localRecordQueue.acknowledge_records(
+    if progress is not None:
+        accepted = {str(value) for value in response.get("accepted_ids", [])}
+        progress[label + "_accepted"] = sum(
+            str(record[id_field]) in accepted for record in records
+        )
+        if progress[label + "_accepted"] < len(records):
+            progress.setdefault("warning", "Server did not acknowledge the complete batch")
+            progress.setdefault("warning_stage", label + ".upload")
+        progress["stage"] = label + ".acknowledge"
+    removed = localRecordQueue.acknowledge_records(
         file_path,
         fieldnames,
         id_field,
         response.get("accepted_ids", []),
     )
+    if progress is not None:
+        progress[label + "_removed"] = removed
+        if removed < progress[label + "_accepted"]:
+            progress.setdefault("warning", "Acknowledged records were not all removed locally")
+            progress.setdefault("warning_stage", label + ".acknowledge")
+    return removed
 
 
 def transmit_pending_records(
@@ -57,13 +80,16 @@ def transmit_pending_records(
     if _customer_interaction_blocks(allow_during_customer_interaction):
         return False
 
+    progress = {"stage": "pix.confirmations"}
+    failure = None
     try:
         if include_pix:
-            pixDeliveryConfirmation.transmit_pending()
+            progress["pix_confirmed"] = pixDeliveryConfirmation.transmit_pending()
 
         if _customer_interaction_blocks(allow_during_customer_interaction):
             return True
 
+        progress["stage"] = "transactions.read"
         transactions = localRecordQueue.read_batch(
             PENDING_TRANSACTIONS_FILE,
             localRecordQueue.TRANSACTION_FIELDS,
@@ -76,11 +102,14 @@ def transmit_pending_records(
             PENDING_TRANSACTIONS_FILE,
             localRecordQueue.TRANSACTION_FIELDS,
             allow_during_customer_interaction,
+            progress,
+            "transactions",
         )
 
         if _customer_interaction_blocks(allow_during_customer_interaction):
             return True
 
+        progress["stage"] = "events.read"
         events = localRecordQueue.read_batch(
             PENDING_EVENTS_FILE,
             localRecordQueue.EVENT_FIELDS,
@@ -93,8 +122,17 @@ def transmit_pending_records(
             PENDING_EVENTS_FILE,
             localRecordQueue.EVENT_FIELDS,
             allow_during_customer_interaction,
+            progress,
+            "events",
         )
+        progress["stage"] = "complete"
         return True
-    except Exception:
-        # Upload failures must never affect payments or create self-referential logs.
+    except Exception as error:
+        failure = error
         return False
+    finally:
+        # Recovery uploads inside a customer flow retain their existing timing.
+        if not allow_during_customer_interaction:
+            recordUploadDiagnostics.report(
+                progress, failure, PENDING_TRANSACTIONS_FILE, PENDING_EVENTS_FILE,
+            )

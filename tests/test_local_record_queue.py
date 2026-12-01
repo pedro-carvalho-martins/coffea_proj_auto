@@ -18,6 +18,15 @@ import shared_resource
 
 class LocalRecordQueueTests(unittest.TestCase):
     def setUp(self):
+        diagnostic_patch = patch.object(recordTransmissionProcess.recordUploadDiagnostics, "report")
+        self.diagnostic_report = diagnostic_patch.start()
+        self.addCleanup(diagnostic_patch.stop)
+        identity_patch = patch.object(recordTransmissionProcess.rwSystemId, "readSystemId", return_value="38a486cd-a2af-42a4-a107-e6e467ef04aa")
+        identity_patch.start()
+        self.addCleanup(identity_patch.stop)
+        token_patch = patch.object(recordTransmissionProcess.rwServerPairingSettings, "read_pairing_token", return_value="token")
+        token_patch.start()
+        self.addCleanup(token_patch.stop)
         self.temporary_directory = tempfile.TemporaryDirectory()
         self.transactions_file = os.path.join(
             self.temporary_directory.name,
@@ -288,6 +297,51 @@ class LocalRecordQueueTests(unittest.TestCase):
 
         self.assertFalse(transmitted)
         post_json.assert_not_called()
+        self.diagnostic_report.assert_not_called()
+
+    def test_pix_queue_error_is_reported_without_starting_card_upload(self):
+        error = ValueError("Unexpected Pix delivery CSV header")
+        with patch.object(
+            recordTransmissionProcess.pixDeliveryConfirmation,
+            "transmit_pending", side_effect=error,
+        ), patch.object(recordTransmissionProcess, "post_json") as post:
+            self.assertFalse(recordTransmissionProcess.transmit_pending_records())
+        post.assert_not_called()
+        progress, failure, *_paths = self.diagnostic_report.call_args.args
+        self.assertEqual(progress["stage"], "pix.confirmations")
+        self.assertIs(failure, error)
+
+    def test_acknowledgement_write_failure_is_distinguished_from_upload(self):
+        records = [{"record_id": "record-1"}]
+        progress = {}
+        error = PermissionError(13, "Permission denied")
+        with patch.object(
+            recordTransmissionProcess, "post_json",
+            return_value={"accepted_ids": ["record-1"]},
+        ), patch.object(localRecordQueue, "acknowledge_records", side_effect=error):
+            with self.assertRaises(PermissionError):
+                recordTransmissionProcess._send_batch(
+                    "/transactions/batch", records, "record_id", self.transactions_file,
+                    localRecordQueue.TRANSACTION_FIELDS, progress=progress,
+                )
+        self.assertEqual(progress["stage"], "transactions.acknowledge")
+        self.assertEqual(progress["transactions_accepted"], 1)
+
+    def test_missing_acknowledgements_are_reported_without_removing_records(self):
+        progress = {}
+        record_id = localRecordQueue.record_transaction(
+            "2.50", "Debito", "concluida", self.transactions_file,
+        )
+        records = localRecordQueue.read_batch(self.transactions_file, localRecordQueue.TRANSACTION_FIELDS)
+        with patch.object(recordTransmissionProcess, "post_json", return_value={"accepted_ids": []}):
+            removed = recordTransmissionProcess._send_batch(
+                "/transactions/batch", records, "record_id", self.transactions_file,
+                localRecordQueue.TRANSACTION_FIELDS, progress=progress,
+            )
+        self.assertEqual(removed, 0)
+        self.assertEqual(progress["warning_stage"], "transactions.upload")
+        remaining = localRecordQueue.read_batch(self.transactions_file, localRecordQueue.TRANSACTION_FIELDS)
+        self.assertEqual(remaining[0]["record_id"], record_id)
 
     def test_recovery_upload_can_send_records_without_pix_or_heartbeat(self):
         record_id = localRecordQueue.record_transaction(
@@ -337,6 +391,7 @@ class LocalRecordQueueTests(unittest.TestCase):
         self.assertTrue(transmitted)
         pix.assert_not_called()
         post_json.assert_called_once()
+        self.diagnostic_report.assert_not_called()
 
 
 if __name__ == "__main__":
