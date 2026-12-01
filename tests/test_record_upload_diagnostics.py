@@ -41,7 +41,10 @@ class RecordUploadDiagnosticsTests(unittest.TestCase):
 
     @staticmethod
     def accept(_endpoint, payload, _token, timeout):
-        return {"accepted_ids": [payload["records"][0]["event_id"]]}
+        return {"accepted_ids": [record["event_id"] for record in payload["records"]]}
+
+    def messages(self):
+        return "\n".join(record["short_message"] for record in self.post.call_args.args[1]["records"])
 
     def report(self, progress=None, error=None):
         diagnostics.report(progress or {"stage": "complete"}, error, self.transactions, self.events)
@@ -52,11 +55,17 @@ class RecordUploadDiagnosticsTests(unittest.TestCase):
         record = payload["records"][0]
         self.assertEqual(endpoint, "/events/batch")
         self.assertEqual(record["error_code"], "record_upload.snapshot")
-        self.assertIn("tx:missing", record["short_message"])
-        self.assertIn("pix:missing", record["short_message"])
-        self.assertIn("events:missing", record["short_message"])
-        self.assertIn("free_MB=", record["short_message"])
-        self.assertLessEqual(len(record["short_message"]), 500)
+        self.assertIn("tx:missing", self.messages())
+        self.assertIn("pix:missing", self.messages())
+        self.assertIn("events:missing", self.messages())
+        self.assertIn("free_MB=", self.messages())
+        self.assertIn("csv_field_limit=", self.messages())
+        records = payload["records"]
+        self.assertEqual(len(records), 4)
+        self.assertEqual(len({entry["event_id"] for entry in records}), 4)
+        self.assertEqual(len({entry["short_message"].split(";")[0] for entry in records}), 1)
+        self.assertTrue(all(len(entry["short_message"]) <= 500 for entry in records))
+        self.assertLess(len(json.dumps(payload).encode("utf-8")), 4000)
         self.assertEqual(self.post.call_args.kwargs["timeout"], 3)
         self.assertFalse(os.path.exists(self.transactions))
         diagnostics._memory_state.clear()
@@ -71,7 +80,7 @@ class RecordUploadDiagnosticsTests(unittest.TestCase):
         self.report({"stage": "transactions.read"}, ValueError("Unexpected pending CSV header"))
         record = self.post.call_args.args[1]["records"][0]
         self.assertEqual(record["error_code"], "record_upload.failure")
-        self.assertIn("header=unexpected", record["short_message"])
+        self.assertIn("header=unexpected", self.messages())
         self.assertIn("stage=transactions.read", record["short_message"])
         with open(self.transactions, "rb") as queue:
             self.assertEqual(queue.read(), contents)
@@ -86,9 +95,32 @@ class RecordUploadDiagnosticsTests(unittest.TestCase):
         self.assertFalse(result)
         normal_upload.assert_not_called()
         self.post.assert_called_once()
-        message = self.post.call_args.args[1]["records"][0]["short_message"]
+        message = self.messages()
         self.assertIn("Unexpected pending CSV header", message)
         self.assertIn("header=unexpected", message)
+
+    def test_csv_field_limit_error_keeps_parser_reason_and_file_metadata(self):
+        fields = diagnostics.localRecordQueue.TRANSACTION_FIELDS
+        with open(self.transactions, "w", encoding="utf-8", newline="") as queue:
+            writer = csv.DictWriter(queue, fieldnames=fields)
+            writer.writeheader()
+            writer.writerow({"record_id": "x" * (csv.field_size_limit() + 1)})
+        with open(self.transactions, "rb") as queue:
+            original = queue.read()
+        with patch.object(recordTransmissionProcess, "PENDING_TRANSACTIONS_FILE", self.transactions), patch.object(
+            recordTransmissionProcess, "PENDING_EVENTS_FILE", self.events,
+        ):
+            result = recordTransmissionProcess.transmit_pending_records(include_pix=False)
+        self.assertFalse(result)
+        message = self.messages()
+        self.assertIn("field larger than field limit", message)
+        self.assertIn(f"tx:bytes={len(original)},header=ok,unreadable", message)
+        self.assertTrue(all(len(entry["short_message"]) <= 500 for entry in self.post.call_args.args[1]["records"]))
+        with open(self.transactions, "rb") as queue:
+            self.assertEqual(queue.read(), original)
+
+    def test_csv_nul_error_explanation_is_retained(self):
+        self.assertIn("line contains NUL", diagnostics.describe_error(csv.Error("line contains NUL")))
 
     def test_failure_is_throttled_across_restarts_then_repeated_hourly(self):
         progress = {"stage": "pix.confirmations"}
@@ -135,7 +167,7 @@ class RecordUploadDiagnosticsTests(unittest.TestCase):
         error = DeviceApiError("HTTP 422: " + json.dumps(detail))
         error.__cause__ = HTTPError("https://example.test", 422, "secret-token", {}, None)
         self.report({"stage": "transactions.upload"}, error)
-        message = self.post.call_args.args[1]["records"][0]["short_message"]
+        message = self.messages()
         self.assertIn("HTTP 422 field=body.records.0.status type=literal_error", message)
         self.assertNotIn("private-card-data", message)
         self.assertNotIn("secret-token", message)
@@ -173,7 +205,45 @@ class RecordUploadDiagnosticsTests(unittest.TestCase):
         self.report({"stage": "transactions.upload", "transactions_submitted": 50}, error)
         message = self.post.call_args.args[1]["records"][0]["short_message"]
         self.assertLessEqual(len(message), 500)
-        self.assertTrue(message.startswith("stage=transactions.upload; HTTP 422"))
+        self.assertIn("stage=transactions.upload; HTTP 422", message)
+
+    def test_binary_sampling_reports_nuls_in_head_and_tail_without_changing_file(self):
+        limit = diagnostics.BINARY_SAMPLE_BYTES
+        content = b"private" + b"\x00" + b"x" * (limit * 3) + b"\x00tail"
+        with open(self.transactions, "wb") as queue:
+            queue.write(content)
+        detail = diagnostics._binary_sample(self.transactions)
+        self.assertIn(f"sample_bytes={limit * 2}/{len(content)}", detail)
+        self.assertIn("NUL_sampled=2,first_NUL_sampled=7", detail)
+        self.assertNotIn("private", detail)
+        with open(self.transactions, "rb") as queue:
+            self.assertEqual(queue.read(), content)
+
+    def test_partial_batch_acknowledgement_does_not_mark_report_complete(self):
+        self.clock.return_value = 11000
+        self.post.side_effect = lambda _endpoint, payload, _token, timeout: {
+            "accepted_ids": [payload["records"][0]["event_id"]]
+        }
+        self.report()
+        first_ids = [record["event_id"] for record in self.post.call_args.args[1]["records"]]
+        diagnostics._memory_state.clear()
+        self.clock.return_value += 901
+        self.report()
+        self.assertEqual(self.post.call_count, 2)
+        self.assertEqual(first_ids, [record["event_id"] for record in self.post.call_args.args[1]["records"]])
+
+    def test_expanded_report_is_sent_after_upgrading_the_diagnostic_format(self):
+        error = ValueError("Unexpected pending CSV header")
+        diagnostics._save_state({
+            "last_attempt": self.clock.return_value - 901,
+            "last_sent": self.clock.return_value - 901,
+            "initial_sent": True,
+            "signature": "transactions.read:" + diagnostics.describe_error(error),
+        })
+        diagnostics._memory_state.clear()
+        self.report({"stage": "transactions.read"}, error)
+        self.post.assert_called_once()
+        self.assertEqual(len(self.post.call_args.args[1]["records"]), 4)
 
 
 if __name__ == "__main__":

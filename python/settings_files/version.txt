@@ -1,1 +1,1 @@
-1.7.4-diagnosis
+1.7.4-diagnosis-02
