@@ -1,11 +1,11 @@
 """Durable, idempotent Pix delivery confirmation with immediate retries."""
 
-import csv
-import os
 import time
 from datetime import datetime
+import queueStorage
+import storageHealth
 
-from app_paths import PENDING_PIX_DELIVERIES_FILE, ensure_parent_dir
+from app_paths import PENDING_PIX_DELIVERIES_FILE
 import rwServerPairingSettings
 import rwSystemId
 from server_api_client import post_json
@@ -30,25 +30,24 @@ def _now_iso():
 
 
 def _read_locked(file_path):
-    if not os.path.isfile(file_path) or os.path.getsize(file_path) == 0:
-        return []
-    with open(file_path, "r", newline="", encoding="utf-8") as csv_file:
-        reader = csv.DictReader(csv_file)
-        if tuple(reader.fieldnames or ()) != DELIVERY_FIELDS:
-            raise ValueError("Unexpected Pix delivery CSV header")
-        return list(reader)
+    return queueStorage.read_locked(file_path, DELIVERY_FIELDS, _validate_record)
+
+
+def _validate_record(record):
+    if any(value is None or "\x00" in str(value) for value in record.values()):
+        raise ValueError("Invalid Pix CSV value")
+    if not record["txid"] or len(record["txid"]) > 100 or record["outcome"] not in ("concluida", "incerta"):
+        raise ValueError("Invalid Pix delivery record")
+    datetime.fromisoformat(record["datetime"])
+    for field in ("pulsos_esperados", "pulsos_concluidos", "pulsos_retentados"):
+        if not 0 <= int(record[field]) <= 100000:
+            raise ValueError("Invalid pulse count")
+    if len(record["erro_entrega"]) > 500:
+        raise ValueError("Invalid Pix delivery error")
 
 
 def _write_locked(file_path, records):
-    ensure_parent_dir(file_path)
-    temporary_path = file_path + ".tmp"
-    with open(temporary_path, "w", newline="", encoding="utf-8") as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=DELIVERY_FIELDS)
-        writer.writeheader()
-        writer.writerows(records)
-        csv_file.flush()
-        os.fsync(csv_file.fileno())
-    os.replace(temporary_path, file_path)
+    queueStorage.write_locked(file_path, DELIVERY_FIELDS, records, _validate_record)
 
 
 def _build_record(
@@ -192,7 +191,8 @@ def transmit_pending(file_path=None, limit=10):
     for record in read_pending(file_path)[:limit]:
         try:
             _send(record)
-        except Exception:
+        except Exception as error:
+            storageHealth.note_failure("pix.delivery_upload", file_path or PENDING_PIX_DELIVERIES_FILE, error)
             break
         acknowledge(record["txid"], file_path)
         transmitted += 1

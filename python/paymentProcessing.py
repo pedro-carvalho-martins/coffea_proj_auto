@@ -5,6 +5,8 @@ import uuid
 import localRecordQueue
 import rwLogCSV
 import rwCommunicationType
+import storageHealth
+from app_paths import PENDING_TRANSACTIONS_FILE
 
 
 PAYMENT_EXECUTABLE = "../plugpag_integration/rpi_plugpag_dev/output/payment_request_plugpag"
@@ -34,6 +36,7 @@ def parse_payment_output(output):
 
 
 def _record_pending_payment(price, payment_method, reference):
+    record_id = str(uuid.uuid4())
     try:
         return localRecordQueue.record_transaction(
             price,
@@ -41,9 +44,11 @@ def _record_pending_payment(price, payment_method, reference):
             "pendente",
             moderninha_reference=reference,
             modo_comunicacao=rwCommunicationType.readCommunicationType(),
+            record_id=record_id,
         )
-    except Exception:
-        return None
+    except Exception as error:
+        storageHealth.note_failure("payment.pending_save", PENDING_TRANSACTIONS_FILE, error, record_id)
+        return record_id
 
 
 def _persist_payment_record(record_id, price, payment_method, status, metadata):
@@ -58,10 +63,12 @@ def _persist_payment_record(record_id, price, payment_method, status, metadata):
             price,
             payment_method,
             status,
+            record_id=record_id,
             **metadata,
         )
-    except Exception:
+    except Exception as error:
         # Diagnostic persistence must never alter the payment result.
+        storageHealth.note_failure("payment.result_save", PENDING_TRANSACTIONS_FILE, error, record_id)
         return None
 
 

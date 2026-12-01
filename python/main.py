@@ -5,6 +5,7 @@ import tkinter as tk
 import navigation
 import connCheckProcess
 import rwSystemId
+import recordTransmissionProcess
 
 
 ## Configurando o container principal
@@ -24,6 +25,7 @@ session_number = session_number + 1
 
 # Forces creation of the persistent machine ID on first execution.
 rwSystemId.readSystemId()
+recordTransmissionProcess.prepare_queues()
 
 navigation.navigate_startupFrame(session_number)
 

@@ -27,6 +27,7 @@ def button_clicked(index_button, lista_metodos_pag, price_selected, pmethodFrame
 def getPaymentMethodList():
 
     lista_metodos_pag_habilitados = rwPaymentMethodsList.readListDisplay()
+    lista_metodos_pag_habilitados.sort(key=lambda method: method != "QR Code (Pix)")
     status_conexoes = rwConnCheckFile.readConnCheckStatus()
 
     conn_error_pMethods = []

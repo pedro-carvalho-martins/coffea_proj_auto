@@ -1,14 +1,13 @@
 """Small durable CSV queues for records awaiting HTTPS ingestion."""
 
-import csv
-import os
 import threading
 import time
 import uuid
+import queueStorage
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-from app_paths import PENDING_EVENTS_FILE, PENDING_TRANSACTIONS_FILE, ensure_parent_dir
+from app_paths import PENDING_EVENTS_FILE, PENDING_TRANSACTIONS_FILE
 from shared_resource import file_lock
 
 
@@ -62,16 +61,49 @@ def _now_iso():
 
 
 def _append_row(file_path, fieldnames, row):
-    ensure_parent_dir(file_path)
     with file_lock:
-        if tuple(fieldnames) == TRANSACTION_FIELDS:
-            _migrate_transaction_file_locked(file_path)
-        file_exists = os.path.isfile(file_path) and os.path.getsize(file_path) > 0
-        with open(file_path, "a", newline="", encoding="utf-8") as csv_file:
-            writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
-            if not file_exists:
-                writer.writeheader()
-            writer.writerow(row)
+        queueStorage.append_locked(file_path, fieldnames, row, _validate_row, _supported_headers(fieldnames))
+
+
+def _supported_headers(fields):
+    if tuple(fields) == TRANSACTION_FIELDS:
+        return (LEGACY_TRANSACTION_FIELDS, PRE_DELIVERY_TRANSACTION_FIELDS, DELIVERY_TRANSACTION_FIELDS)
+    return ()
+
+
+def _validate_row(row):
+    if any(value is None or "\x00" in str(value) for value in row.values()):
+        raise ValueError("Invalid CSV value")
+    datetime.fromisoformat(str(row["datetime"]))
+    if "event_id" in row:
+        uuid.UUID(str(row["event_id"]))
+        for field in ("component", "error_code", "version", "short_message"):
+            if not row[field] or len(str(row[field])) > (500 if field == "short_message" else 100):
+                raise ValueError("Invalid event field")
+        return
+    uuid.UUID(str(row["record_id"]))
+    if int(row["valor_centavos"]) <= 0 or row["metodo_pag"] not in ("D\u00e9bito", "Cr\u00e9dito", "Voucher"):
+        raise ValueError("Invalid transaction")
+    if row["status"] not in ("pendente", "concluida", "falha", "pago_aguardando_confirmacao_entrega", "pago_entrega_nao_confirmada"):
+        raise ValueError("Invalid transaction status")
+    if row.get("datetime_conclusao"):
+        datetime.fromisoformat(row["datetime_conclusao"])
+    if row.get("cartao_ultimos_quatro") and (len(row["cartao_ultimos_quatro"]) != 4 or not row["cartao_ultimos_quatro"].isascii() or not row["cartao_ultimos_quatro"].isdigit()):
+        raise ValueError("Invalid card suffix")
+    if row.get("modo_comunicacao") not in (None, "", "pulso", "mdb"):
+        raise ValueError("Invalid communication mode")
+    for field in ("pulsos_esperados", "pulsos_concluidos", "pulsos_retentados"):
+        if row.get(field) not in (None, "") and not 0 <= int(row[field]) <= 100000:
+            raise ValueError("Invalid pulse count")
+    if row.get("moderninha_return_code") not in (None, ""):
+        int(row["moderninha_return_code"])
+    for field, limit in (
+        ("identificador_pagamento", 100), ("moderninha_reference", 50),
+        ("host_nsu", 50), ("card_brand", 50), ("card_bin", 20),
+        ("moderninha_message", 500), ("erro_entrega", 500),
+    ):
+        if len(row.get(field, "")) > limit:
+            raise ValueError("Transaction field exceeds API limit")
 
 
 def _value_to_centavos(value):
@@ -84,38 +116,8 @@ def _value_to_centavos(value):
     return int(normalized * 100)
 
 
-def _migrate_transaction_file_locked(file_path):
-    if not os.path.isfile(file_path) or os.path.getsize(file_path) == 0:
-        return
-
-    with open(file_path, "r", newline="", encoding="utf-8") as csv_file:
-        reader = csv.DictReader(csv_file)
-        existing_fields = tuple(reader.fieldnames or ())
-        if existing_fields == TRANSACTION_FIELDS:
-            return
-        if existing_fields not in (
-            LEGACY_TRANSACTION_FIELDS,
-            PRE_DELIVERY_TRANSACTION_FIELDS,
-            DELIVERY_TRANSACTION_FIELDS,
-        ):
-            return
-        rows = list(reader)
-
-    temporary_path = file_path + ".schema.tmp"
-    with open(temporary_path, "w", newline="", encoding="utf-8") as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=TRANSACTION_FIELDS)
-        writer.writeheader()
-        writer.writerows(
-            {field: row.get(field, "") for field in TRANSACTION_FIELDS}
-            for row in rows
-        )
-        csv_file.flush()
-        os.fsync(csv_file.fileno())
-    os.replace(temporary_path, file_path)
-
-
-def record_transaction(value, payment_method, status, file_path=None, **metadata):
-    record_id = str(uuid.uuid4())
+def record_transaction(value, payment_method, status, file_path=None, record_id=None, **metadata):
+    record_id = str(record_id or uuid.uuid4())
     _append_row(
         file_path or PENDING_TRANSACTIONS_FILE,
         TRANSACTION_FIELDS,
@@ -149,15 +151,7 @@ def record_transaction(value, payment_method, status, file_path=None, **metadata
 def update_transaction(record_id, status, file_path=None, **metadata):
     file_path = file_path or PENDING_TRANSACTIONS_FILE
     with file_lock:
-        _migrate_transaction_file_locked(file_path)
-        if not os.path.isfile(file_path) or os.path.getsize(file_path) == 0:
-            return False
-
-        with open(file_path, "r", newline="", encoding="utf-8") as csv_file:
-            reader = csv.DictReader(csv_file)
-            if tuple(reader.fieldnames or ()) != TRANSACTION_FIELDS:
-                raise ValueError("Unexpected pending CSV header")
-            rows = list(reader)
+        rows = queueStorage.read_locked(file_path, TRANSACTION_FIELDS, _validate_row, _supported_headers(TRANSACTION_FIELDS))
 
         target = next(
             (row for row in rows if row.get("record_id") == str(record_id)),
@@ -194,14 +188,7 @@ def update_transaction(record_id, status, file_path=None, **metadata):
                 metadata["cartao_ultimos_quatro"]
             )[-4:]
 
-        temporary_path = file_path + ".tmp"
-        with open(temporary_path, "w", newline="", encoding="utf-8") as csv_file:
-            writer = csv.DictWriter(csv_file, fieldnames=TRANSACTION_FIELDS)
-            writer.writeheader()
-            writer.writerows(rows)
-            csv_file.flush()
-            os.fsync(csv_file.fileno())
-        os.replace(temporary_path, file_path)
+        queueStorage.write_locked(file_path, TRANSACTION_FIELDS, rows, _validate_row)
         return True
 
 
@@ -281,48 +268,21 @@ def read_batch(file_path, fieldnames, limit=50):
     if limit <= 0:
         return []
     with file_lock:
-        if tuple(fieldnames) == TRANSACTION_FIELDS:
-            _migrate_transaction_file_locked(file_path)
-        if not os.path.isfile(file_path) or os.path.getsize(file_path) == 0:
-            return []
-        with open(file_path, "r", newline="", encoding="utf-8") as csv_file:
-            reader = csv.DictReader(csv_file)
-            if tuple(reader.fieldnames or ()) != tuple(fieldnames):
-                raise ValueError("Unexpected pending CSV header")
-            records = []
-            for row in reader:
-                records.append(row)
-                if len(records) >= limit:
-                    break
-            return records
+        return queueStorage.read_locked(file_path, fieldnames, _validate_row, _supported_headers(fieldnames), limit)
 
 
 def acknowledge_records(file_path, fieldnames, id_field, accepted_ids):
-    accepted = {str(record_id) for record_id in accepted_ids}
+    accepted = {str(uuid.UUID(str(record_id))) for record_id in accepted_ids}
     if not accepted:
         return 0
 
     with file_lock:
-        if tuple(fieldnames) == TRANSACTION_FIELDS:
-            _migrate_transaction_file_locked(file_path)
-        if not os.path.isfile(file_path) or os.path.getsize(file_path) == 0:
-            return 0
-        with open(file_path, "r", newline="", encoding="utf-8") as csv_file:
-            reader = csv.DictReader(csv_file)
-            if tuple(reader.fieldnames or ()) != tuple(fieldnames):
-                raise ValueError("Unexpected pending CSV header")
-            rows = list(reader)
+        rows = queueStorage.read_locked(file_path, fieldnames, _validate_row, _supported_headers(fieldnames))
 
-        remaining = [row for row in rows if row.get(id_field) not in accepted]
+        remaining = [row for row in rows if str(uuid.UUID(row[id_field])) not in accepted]
         removed = len(rows) - len(remaining)
-        temporary_path = file_path + ".tmp"
-        with open(temporary_path, "w", newline="", encoding="utf-8") as csv_file:
-            writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(remaining)
-            csv_file.flush()
-            os.fsync(csv_file.fileno())
-        os.replace(temporary_path, file_path)
+        if removed:
+            queueStorage.write_locked(file_path, fieldnames, remaining, _validate_row)
         return removed
 
 

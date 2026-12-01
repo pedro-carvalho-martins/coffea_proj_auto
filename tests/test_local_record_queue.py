@@ -38,13 +38,13 @@ class LocalRecordQueueTests(unittest.TestCase):
     def test_transaction_survives_until_its_uuid_is_acknowledged(self):
         first_id = localRecordQueue.record_transaction(
             "2.50",
-            "Debito",
+            "D\u00e9bito",
             "concluida",
             self.transactions_file,
         )
         second_id = localRecordQueue.record_transaction(
             "3.00",
-            "Credito",
+            "Cr\u00e9dito",
             "falha",
             self.transactions_file,
         )
@@ -74,7 +74,7 @@ class LocalRecordQueueTests(unittest.TestCase):
     def test_pending_transaction_is_updated_in_place(self):
         record_id = localRecordQueue.record_transaction(
             "1.00",
-            "Credito",
+            "Cr\u00e9dito",
             "pendente",
             self.transactions_file,
             moderninha_reference="ABC1234567",
@@ -103,7 +103,7 @@ class LocalRecordQueueTests(unittest.TestCase):
     def test_pending_update_does_not_set_completion_timestamp(self):
         record_id = localRecordQueue.record_transaction(
             "1.00",
-            "Credito",
+            "Cr\u00e9dito",
             "pendente",
             self.transactions_file,
         )
@@ -124,7 +124,7 @@ class LocalRecordQueueTests(unittest.TestCase):
     def test_delivery_result_is_kept_with_the_moderninha_transaction(self):
         record_id = localRecordQueue.record_transaction(
             "1.49",
-            "Credito",
+            "Cr\u00e9dito",
             "pago_aguardando_confirmacao_entrega",
             self.transactions_file,
         )
@@ -150,7 +150,7 @@ class LocalRecordQueueTests(unittest.TestCase):
     def test_transaction_keeps_communication_mode(self):
         localRecordQueue.record_transaction(
             "1.49",
-            "Credito",
+            "Cr\u00e9dito",
             "pendente",
             self.transactions_file,
             modo_comunicacao="mdb",
@@ -171,10 +171,10 @@ class LocalRecordQueueTests(unittest.TestCase):
             writer.writeheader()
             writer.writerow(
                 {
-                    "record_id": "legacy-id",
+                    "record_id": "957ea487-7834-43ff-b02b-2f04b9cd9cbc",
                     "datetime": "2026-08-06T10:00:00-03:00",
                     "valor_centavos": "100",
-                    "metodo_pag": "Credito",
+                    "metodo_pag": "Cr\u00e9dito",
                     "status": "concluida",
                 }
             )
@@ -184,7 +184,7 @@ class LocalRecordQueueTests(unittest.TestCase):
             localRecordQueue.TRANSACTION_FIELDS,
         )
 
-        self.assertEqual(records[0]["record_id"], "legacy-id")
+        self.assertEqual(records[0]["record_id"], "957ea487-7834-43ff-b02b-2f04b9cd9cbc")
         self.assertEqual(records[0]["identificador_pagamento"], "")
         self.assertEqual(records[0]["modo_comunicacao"], "")
         with open(self.transactions_file, "r", newline="", encoding="utf-8") as csv_file:
@@ -239,7 +239,7 @@ class LocalRecordQueueTests(unittest.TestCase):
     def test_transmitter_removes_only_server_acknowledged_records(self):
         record_id = localRecordQueue.record_transaction(
             "2.50",
-            "Debito",
+            "D\u00e9bito",
             "concluida",
             self.transactions_file,
         )
@@ -292,7 +292,7 @@ class LocalRecordQueueTests(unittest.TestCase):
     def test_recovery_upload_can_send_records_without_pix_or_heartbeat(self):
         record_id = localRecordQueue.record_transaction(
             "2.50",
-            "Debito",
+            "D\u00e9bito",
             "pago_entrega_nao_confirmada",
             self.transactions_file,
             modo_comunicacao="mdb",
