@@ -49,3 +49,13 @@ def get_json(path, query, token, timeout=10):
         method="GET",
     )
     return _send(http_request, timeout)
+
+
+def post_bytes(path, data, token, timeout=10):
+    http_request = request.Request(
+        f"{DEVICE_API_BASE_URL}{path}", data=data,
+        headers={"Authorization": f"Bearer {token}",
+                 "Content-Type": "application/octet-stream", "Accept": "application/json"},
+        method="POST",
+    )
+    return _send(http_request, timeout)

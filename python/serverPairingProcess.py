@@ -95,7 +95,7 @@ def _sync_cycle(transmit_records, accept_commands=True):
                 ),
             },
             "command_results": [],
-            "capabilities": ["command_batch_v1", "close_app_v1"],
+            "capabilities": ["command_batch_v1", "close_app_v1", "backup_upload_v1"],
         }
         current_methods = rwPaymentMethodsList.readListSettings()
         payload["settings"]["payment_methods"] = {
@@ -151,7 +151,7 @@ def _commands_need_confirmation(handled_commands):
     if not handled_commands:
         return False
     return not any(
-        command.get("type") == "reboot" for command in handled_commands
+        command.get("type") in {"reboot", "backup_upload"} for command in handled_commands
     )
 
 

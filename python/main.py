@@ -1,3 +1,8 @@
+import backupUploadProcess
+
+if backupUploadProcess.run_if_requested():
+    raise SystemExit(0)
+
 import tkinter as tk
 
 #import tkinter_frames.tkHelloFrame as tkHelloFrame

@@ -14,6 +14,7 @@ import rwPulseCoinValue
 import rwPricesList
 import rwSystemName
 import shared_resource
+import backupUploadProcess
 from app_paths import REMOTE_COMMAND_RESULT_FILE, UPDATE_INPUT_FILE, ensure_parent_dir
 
 
@@ -60,7 +61,7 @@ def process_commands_if_safe(commands):
         if not process_command_if_safe(command):
             break
         handled_count += 1
-        if command.get("type") in {"reboot", "close_app"}:
+        if command.get("type") in {"reboot", "close_app", "backup_upload"}:
             break
     return handled_count
 
@@ -75,6 +76,14 @@ def process_command_if_safe(command):
             return False
 
         try:
+            if command.get("type") == "backup_upload":
+                if backupUploadProcess.prepare_request(command):
+                    try:
+                        _request_reboot()
+                    except Exception:
+                        backupUploadProcess.cancel_request(command_id)
+                        raise
+                return True
             message, should_reboot = _apply_command(command)
             result = {
                 "command_id": command_id,
